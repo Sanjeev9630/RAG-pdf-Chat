@@ -3,12 +3,21 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
+from rag.chunking import chunk_pages
+from pydantic import BaseModel
 from rag.pdf import extract_pages_from_pdf
+
+from rag.openai_client import embed_texts, get_embedding_model
+from rag.faiss_store import build_and_save_index
 
 router = APIRouter()
 
 DATA_DIR = Path("data")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+class ChunkRequest(BaseModel):
+    chunk_size: int = 1000
+    chunk_overlap: int = 150
 
 
 @router.post("/docs")
@@ -64,3 +73,85 @@ async def extract_pages(doc_id: str) -> dict:
         "preview": preview,
         "message": "PDF text extracted successfully",
     }
+
+
+@router.post("/docs/{doc_id}/chunks")
+async def create_chunks(doc_id: str, body: ChunkRequest) -> dict:
+    doc_dir = DATA_DIR / doc_id
+    pdf_path = doc_dir / "source.pdf"
+
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    try:
+        pages = extract_pages_from_pdf(pdf_path)
+        chunks = chunk_pages(
+            pages=pages,
+            chunk_size=body.chunk_size,
+            chunk_overlap=body.chunk_overlap,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    preview = [
+        {
+            "chunk_id": c["chunk_id"],
+            "page_number": c["page_number"],
+            "chars": len(c["text"]),
+            "text_preview": c["text"][:250],
+        }
+        for c in chunks[:5]
+    ]
+
+    return {
+        "doc_id": doc_id,
+        "chunk_size": body.chunk_size,
+        "chunk_overlap": body.chunk_overlap,
+        "total_chunks": len(chunks),
+        "preview": preview,
+        "message": "Chunks created successfully",
+    }    
+
+
+@router.post("/docs/{doc_id}/index")
+async def index_document(doc_id: str, body: ChunkRequest) -> dict:
+    doc_dir = DATA_DIR / doc_id
+    pdf_path = doc_dir / "source.pdf"
+
+    if not pdf_path.exists():
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    try:
+        pages = extract_pages_from_pdf(pdf_path)
+        chunks = chunk_pages(
+            pages=pages,
+            chunk_size=body.chunk_size,
+            chunk_overlap=body.chunk_overlap,
+        )
+
+        if not chunks:
+            raise HTTPException(status_code=400, detail="No text chunks found in PDF")
+
+        texts = [c["text"] for c in chunks]
+        embeddings = embed_texts(texts)
+
+        result = build_and_save_index(
+            doc_dir=doc_dir,
+            embeddings=embeddings,
+            chunks=chunks,
+        )
+
+        return {
+            "doc_id": doc_id,
+            "embedding_model": get_embedding_model(),
+            "chunk_size": body.chunk_size,
+            "chunk_overlap": body.chunk_overlap,
+            "total_chunks": len(chunks),
+            "vector_dimension": result["dimension"],
+            "index_path": result["index_path"],
+            "meta_path": result["meta_path"],
+            "message": "Document indexed successfully",
+        }
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))    
