@@ -64,3 +64,34 @@ def load_index_and_meta(doc_dir: Path) -> Tuple[faiss.Index, Dict]:
     index = faiss.read_index(str(index_path))
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     return index, meta
+
+
+def search_index(
+    index: faiss.Index,
+    meta: Dict,
+    query_embedding: List[float],
+    top_k: int = 5,
+) -> List[Dict]:
+    if top_k <= 0:
+        return []
+    q = np.array([query_embedding], dtype=np.float32)
+    q = _normalize(q)
+    scores, indices = index.search(q, top_k)
+    chunks = meta.get("chunks", [])
+    results: List[Dict] = []
+    for rank, idx in enumerate(indices[0]):
+        if idx == -1:
+            continue
+        if idx >= len(chunks):
+            continue
+        chunk = chunks[idx]
+        results.append(
+            {
+                "rank": rank + 1,
+                "score": float(scores[0][rank]),
+                "chunk_id": chunk["chunk_id"],
+                "page_number": chunk["page_number"],
+                "text": chunk["text"],
+            }
+        )
+    return results    

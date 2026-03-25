@@ -10,6 +10,12 @@ from rag.pdf import extract_pages_from_pdf
 from rag.openai_client import embed_texts, get_embedding_model
 from rag.faiss_store import build_and_save_index
 
+
+from pydantic import BaseModel, Field
+from rag.openai_client import embed_query, generate_answer
+from rag.faiss_store import load_index_and_meta, search_index
+
+
 router = APIRouter()
 
 DATA_DIR = Path("data")
@@ -18,6 +24,12 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 class ChunkRequest(BaseModel):
     chunk_size: int = 1000
     chunk_overlap: int = 150
+
+
+class ChatRequest(BaseModel):
+    doc_id: str
+    question: str = Field(min_length=1)
+    top_k: int = 5
 
 
 @router.post("/docs")
@@ -155,3 +167,45 @@ async def index_document(doc_id: str, body: ChunkRequest) -> dict:
 
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))    
+
+
+@router.post("/chat")
+async def chat_with_doc(body: ChatRequest) -> dict:
+    doc_dir = DATA_DIR / body.doc_id
+    try:
+        index, meta = load_index_and_meta(doc_dir)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Index not found for this doc_id")
+    query_vec = embed_query(body.question)
+    contexts = search_index(
+        index=index,
+        meta=meta,
+        query_embedding=query_vec,
+        top_k=body.top_k,
+    )
+    if not contexts:
+        return {
+            "doc_id": body.doc_id,
+            "question": body.question,
+            "answer": "I don't know based on this document.",
+            "contexts": [],
+        }
+    answer = generate_answer(
+        question=body.question,
+        contexts=contexts,
+    )
+    return {
+        "doc_id": body.doc_id,
+        "question": body.question,
+        "answer": answer,
+        "contexts": [
+            {
+                "rank": c["rank"],
+                "score": c["score"],
+                "chunk_id": c["chunk_id"],
+                "page_number": c["page_number"],
+                "text_preview": c["text"][:250],
+            }
+            for c in contexts
+        ],
+    }        
